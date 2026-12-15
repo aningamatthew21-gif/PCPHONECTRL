@@ -31,8 +31,20 @@ namespace PhoneCtrl
         [DllImport("user32.dll")]
         private static extern bool SetCursorPos(int x, int y);
 
+        [DllImport("user32.dll")]
+        private static extern int GetMessage(out MSG msg, IntPtr hWnd, uint min, uint max);
+        [DllImport("user32.dll")]
+        private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }
+
+        private const uint WM_QUIT = 0x0012;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr extra; }
@@ -68,8 +80,14 @@ namespace PhoneCtrl
         private bool _keyboardDirty;
         private CancellationTokenSource? _loopCts;
 
+        // The hooks live on their own high-priority thread with its own message loop. If they ran on the UI
+        // thread, any UI work (animations, artwork, layout) would delay every mouse event system-wide.
+        private Thread? _hookThread;
+        private uint _hookThreadId;
+        private volatile bool _active;
+
         // Right button is held back until we know it's a click (sent to the phone) or a long hold (exit).
-        private readonly DispatcherTimer _rightHoldTimer;
+        private readonly Timer _rightHoldTimer;
         private bool _rightPending;
         private bool _rightClickQueued;
         private TimeSpan _rightHoldToExit = TimeSpan.FromSeconds(2);
@@ -77,7 +95,7 @@ namespace PhoneCtrl
         private uint _exitMods;  // MOD_* bits from HotKeys.TryParse
         private uint _exitVk;
 
-        public bool IsActive { get; private set; }
+        public bool IsActive => _active;
 
         /// <summary>Raised on the UI thread when capture starts (true) or stops (false).</summary>
         public event Action<bool>? ActiveChanged;
@@ -89,17 +107,20 @@ namespace PhoneCtrl
             _mouseProc = MouseHook;       // keep delegates alive (the GC must not collect them)
             _keyboardProc = KeyboardHook;
 
-            _rightHoldTimer = new DispatcherTimer(DispatcherPriority.Input, dispatcher);
-            _rightHoldTimer.Tick += (_, _) =>
+            _rightHoldTimer = new Timer(_ =>
             {
-                _rightHoldTimer.Stop();
-                if (_rightPending)
+                bool exit;
+                lock (_gate)
                 {
+                    exit = _rightPending;
                     _rightPending = false;
-                    Log.Info("Right button held: returning mouse to the PC");
-                    Stop();
                 }
-            };
+                if (exit)
+                {
+                    Log.Info("Right button held: returning mouse to the PC");
+                    _dispatcher.BeginInvoke(new Action(Stop));
+                }
+            }, null, Timeout.Infinite, Timeout.Infinite);
         }
 
         /// <summary>Seconds the right button must be held to give the mouse back (0 = feature off).</summary>
@@ -138,17 +159,38 @@ namespace PhoneCtrl
                 _rightClickQueued = false;
             }
 
-            var module = GetModuleHandle(null);
-            _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, module, 0);
-            _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, module, 0);
-            if (_mouseHook == IntPtr.Zero || _keyboardHook == IntPtr.Zero)
+            bool installed = false;
+            var ready = new ManualResetEventSlim(false); // not disposed: the hook thread may still signal it after a timeout
+            _active = true; // hooks check this from the moment they're installed
+            _hookThread = new Thread(() =>
             {
-                Log.Error($"Could not install input hooks (error {Marshal.GetLastWin32Error()})");
+                _hookThreadId = GetCurrentThreadId();
+                var module = GetModuleHandle(null);
+                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, module, 0);
+                _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, module, 0);
+                installed = _mouseHook != IntPtr.Zero && _keyboardHook != IntPtr.Zero;
+                if (!installed) Log.Error($"Could not install input hooks (error {Marshal.GetLastWin32Error()})");
+                ready.Set();
+                if (installed)
+                {
+                    // Low-level hooks are called through this thread's message loop.
+                    while (GetMessage(out _, IntPtr.Zero, 0, 0) > 0) { }
+                }
                 RemoveHooks();
+            })
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.Highest,
+                Name = "PhoneCtrl input hooks",
+            };
+            _hookThread.Start();
+            ready.Wait(3000);
+            if (!installed)
+            {
+                _active = false;
                 return false;
             }
 
-            IsActive = true;
             _loopCts = new CancellationTokenSource();
             var token = _loopCts.Token;
             _ = Task.Run(() => SendLoopAsync(token));
@@ -159,11 +201,14 @@ namespace PhoneCtrl
 
         public void Stop()
         {
-            if (!IsActive) return;
-            IsActive = false;
-            _rightHoldTimer.Stop();
-            _rightPending = false;
-            RemoveHooks();
+            if (!_active) return;
+            _active = false;
+            _rightHoldTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            lock (_gate) _rightPending = false;
+            if (_hookThreadId != 0) PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            _hookThread?.Join(1000);
+            _hookThread = null;
+            _hookThreadId = 0;
             SetCursorPos(_originalCursor.X, _originalCursor.Y);
             _loopCts?.Cancel();
             _loopCts = null;
@@ -275,9 +320,7 @@ namespace PhoneCtrl
                         {
                             // Don't send yet: a long hold means "give the mouse back".
                             _rightPending = true;
-                            _rightHoldTimer.Stop();
-                            _rightHoldTimer.Interval = _rightHoldToExit;
-                            _rightHoldTimer.Start();
+                            _rightHoldTimer.Change(_rightHoldToExit, Timeout.InfiniteTimeSpan);
                         }
                         else _buttons |= 0x02;
                         break;
@@ -285,7 +328,7 @@ namespace PhoneCtrl
                         if (_rightPending)
                         {
                             _rightPending = false;
-                            _rightHoldTimer.Stop();
+                            _rightHoldTimer.Change(Timeout.Infinite, Timeout.Infinite);
                             _rightClickQueued = true;
                         }
                         else _buttons &= unchecked((byte)~0x02);
@@ -365,7 +408,11 @@ namespace PhoneCtrl
             _ => 0,
         };
 
-        public void Dispose() => Stop();
+        public void Dispose()
+        {
+            Stop();
+            _rightHoldTimer.Dispose();
+        }
     }
 
     /// <summary>Windows virtual-key code → USB HID keyboard usage.</summary>

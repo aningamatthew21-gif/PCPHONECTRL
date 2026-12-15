@@ -61,6 +61,10 @@ namespace PhoneCtrl
         /// </summary>
         public bool LookUpAlbumArt { get; set; } = true;
 
+        // ---- Shortcuts ----
+        /// <summary>Set after PhoneCtrl has put its desktop shortcut down once (so a deleted one isn't re-created).</summary>
+        public bool DesktopShortcutCreated { get; set; } = false;
+
         // ---- Bluetooth ----
         public int ReportIntervalMs { get; set; } = 15;
 

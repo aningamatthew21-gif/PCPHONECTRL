@@ -291,6 +291,8 @@ namespace PhoneCtrl
 
         private void OnMenuExit(object sender, RoutedEventArgs e) => _app.Quit();
 
+        private void OnCloseClick(object sender, RoutedEventArgs e) => _app.Quit();
+
         // ------------------------------------------------------------------ now playing
 
         private string _artworkKey = "";
@@ -363,7 +365,7 @@ namespace PhoneCtrl
             if (playing)
             {
                 _waveTimer ??= CreateWaveTimer();
-                _waveTimer.Start();
+                if (Handle.Visibility == Visibility.Visible) _waveTimer.Start();
             }
             else
             {
@@ -393,11 +395,13 @@ namespace PhoneCtrl
                         : Math.Clamp(previous + (_random.NextDouble() - 0.5) * 0.5, 0.2, 1.0);
                     _barLevels[i] = target;
                     bool rising = target > previous;
-                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(target,
-                        TimeSpan.FromMilliseconds(rising ? 90 : 220))
+                    var anim = new DoubleAnimation(target, TimeSpan.FromMilliseconds(rising ? 90 : 220))
                     {
                         EasingFunction = new QuadraticEase { EasingMode = rising ? EasingMode.EaseOut : EasingMode.EaseIn },
-                    }, HandoffBehavior.SnapshotAndReplace);
+                    };
+                    // A transparent always-on-top window is redrawn in software: 30 fps keeps it cheap.
+                    Timeline.SetDesiredFrameRate(anim, 30);
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, anim, HandoffBehavior.SnapshotAndReplace);
                     i++;
                 }
             };
@@ -429,9 +433,13 @@ namespace PhoneCtrl
             StatusDot.Fill = MakeBrush(color);
             HandleDot.Fill = MakeBrush(color);
             StatusText.Text = string.IsNullOrEmpty(detail) ? state.ToString() : detail;
-            StatusText.ToolTip = StatusText.Text + (state == PeripheralState.Error
-                ? "\nRight-click the tray icon → Restart Bluetooth to try again."
-                : "");
+            StatusText.ToolTip = StatusText.Text + state switch
+            {
+                PeripheralState.Error => "\nPhoneCtrl retries by itself every 20 seconds. To retry now: right-click the tray icon → Restart Bluetooth.",
+                PeripheralState.Advertising => $"\nOn the iPhone: Settings → Bluetooth → tap \"{Environment.MachineName}\"." +
+                    "\nIf it doesn't connect: turn the iPhone's Bluetooth off and on, or tap ⓘ → Forget This Device and pair again.",
+                _ => "",
+            };
         }
 
         private static SolidColorBrush MakeBrush(string hex) =>
@@ -456,6 +464,9 @@ namespace PhoneCtrl
         {
             ExpandedPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
             Handle.Visibility = expanded ? Visibility.Collapsed : Visibility.Visible;
+            // The waveform lives on the collapsed tab: don't animate it while it's hidden.
+            if (expanded) _waveTimer?.Stop();
+            else if (_waveformOn) _waveTimer?.Start();
         }
 
         // ------------------------------------------------------------------ layout (portrait / landscape)

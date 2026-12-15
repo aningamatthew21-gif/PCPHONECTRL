@@ -51,29 +51,12 @@ namespace PhoneCtrl
             };
         }
 
-        /// <summary>Draws a small phone glyph so we don't need an .ico file.</summary>
+        /// <summary>The app icon (Assets/PhoneCtrl.ico, embedded in the exe) at the tray's size.</summary>
         private static Icon DrawIcon()
         {
-            using var bmp = new Bitmap(32, 32);
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                using var body = new GraphicsPath();
-                var r = new Rectangle(8, 2, 16, 28);
-                int d = 6;
-                body.AddArc(r.X, r.Y, d, d, 180, 90);
-                body.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-                body.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-                body.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-                body.CloseFigure();
-                using var fill = new SolidBrush(Color.FromArgb(255, 0, 120, 212));
-                g.FillPath(fill, body);
-                using var screen = new SolidBrush(Color.White);
-                g.FillRectangle(screen, 11, 6, 10, 18);
-                g.FillEllipse(screen, 14, 25, 4, 3);
-            }
-            return Icon.FromHandle(bmp.GetHicon());
+            using var stream = typeof(TrayIcon).Assembly.GetManifestResourceStream("PhoneCtrl.ico");
+            if (stream != null) return new Icon(stream, SystemInformation.SmallIconSize);
+            return SystemIcons.Application;
         }
 
         public void Notify(string title, string text)

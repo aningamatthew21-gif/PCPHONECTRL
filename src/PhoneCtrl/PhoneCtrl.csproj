@@ -13,6 +13,11 @@
     <RootNamespace>PhoneCtrl</RootNamespace>
     <Version>0.3.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\PhoneCtrl.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\PhoneCtrl.ico" LogicalName="PhoneCtrl.ico" />
+  </ItemGroup>
 
 </Project>

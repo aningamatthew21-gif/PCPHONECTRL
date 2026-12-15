@@ -46,6 +46,14 @@ namespace PhoneCtrl.Ble
         private GattLocalCharacteristic? _consumerIn;
         private DateTime _lastSend = DateTime.MinValue;
 
+        // Reliability helpers
+        private GattSession? _session;            // held open with MaintainConnection so Windows keeps the link
+        private BluetoothLEDevice? _phoneDevice;  // kept alive while connected (disposing it can drop the link)
+        private Radio? _radio;
+        private Timer? _watchdog;
+        private bool _canRecover = true;          // false when the hardware simply can't do this
+        private bool _starting;
+
         /// <summary>Minimum gap between two reports. iOS drops reports sent faster than the link interval.</summary>
         public int ReportIntervalMs { get; set; } = 15;
 
@@ -66,8 +74,19 @@ namespace PhoneCtrl.Ble
 
         public async Task StartAsync()
         {
+            if (_starting) return;
+            _starting = true;
             Stop();
             SetState(PeripheralState.Starting, "Starting Bluetooth…");
+            // Every 20 s: if Bluetooth ended up in an error state, try starting it again.
+            _watchdog ??= new Timer(_ =>
+            {
+                if (State == PeripheralState.Error && _canRecover && !_starting)
+                {
+                    Log.Info("Watchdog: restarting Bluetooth");
+                    _ = StartAsync();
+                }
+            }, null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(20));
             try
             {
                 var adapter = await BluetoothAdapter.GetDefaultAsync();
@@ -79,10 +98,16 @@ namespace PhoneCtrl.Ble
                 Log.Info($"Adapter LE={adapter.IsLowEnergySupported} Peripheral={adapter.IsPeripheralRoleSupported}");
                 if (!adapter.IsLowEnergySupported || !adapter.IsPeripheralRoleSupported)
                 {
+                    _canRecover = false;
                     SetState(PeripheralState.Error, "This PC's Bluetooth can't act as a keyboard (no LE peripheral role).");
                     return;
                 }
                 var radio = await adapter.GetRadioAsync();
+                if (radio != null && _radio == null)
+                {
+                    _radio = radio;
+                    _radio.StateChanged += OnRadioStateChanged;
+                }
                 if (radio != null && radio.State != RadioState.On)
                 {
                     SetState(PeripheralState.Error, "Bluetooth is turned off. Turn it on in Windows Settings.");
@@ -106,7 +131,11 @@ namespace PhoneCtrl.Ble
             catch (Exception ex)
             {
                 Log.Error("Start failed", ex);
-                SetState(PeripheralState.Error, "Bluetooth start failed: " + ex.Message);
+                SetState(PeripheralState.Error, "Bluetooth start failed: " + ex.Message + " (retrying)");
+            }
+            finally
+            {
+                _starting = false;
             }
         }
 
@@ -125,6 +154,7 @@ namespace PhoneCtrl.Ble
             {
                 Log.Error("Stop failed", ex);
             }
+            ReleaseLink();
             foreach (var c in _inputs) c.SubscribedClientsChanged -= OnSubscribersChanged;
             _inputs.Clear();
             _hid = null;
@@ -396,8 +426,9 @@ namespace PhoneCtrl.Ble
         private void OnAdvertisementStatusChanged(GattServiceProvider sender, GattServiceProviderAdvertisementStatusChangedEventArgs args)
         {
             Log.Info($"Advertisement status: {args.Status} ({args.Error})");
-            if (args.Error != BluetoothError.Success && args.Status == GattServiceProviderAdvertisementStatus.Aborted)
-                SetState(PeripheralState.Error, $"Bluetooth advertising stopped ({args.Error}).");
+            // "Aborted" with no error is normal while advertising starts up; only a real error counts.
+            if (args.Status == GattServiceProviderAdvertisementStatus.Aborted && args.Error != BluetoothError.Success)
+                SetState(PeripheralState.Error, $"Bluetooth stopped ({args.Error}). Reconnecting…");
             else
                 UpdateConnectionState();
         }
@@ -423,38 +454,73 @@ namespace PhoneCtrl.Ble
                     Log.Error("Could not read phone device id", ex);
                 }
                 SetState(PeripheralState.Connected, $"{ConnectedDeviceName ?? "iPhone"} connected");
-                if (ConnectedDeviceName == null) _ = ResolveDeviceNameAsync();
+                if (_session == null) _ = HoldLinkAsync();
             }
             else
             {
                 ConnectedDeviceName = null;
                 ConnectedDeviceId = null;
+                ReleaseLink();
                 SetState(PeripheralState.Advertising, "Waiting for iPhone…");
             }
         }
 
-        private async Task ResolveDeviceNameAsync()
+        /// <summary>
+        /// Ask Windows to keep the Bluetooth link to the phone open (otherwise it may drop an idle link),
+        /// and read the phone's name for the status line.
+        /// </summary>
+        private async Task HoldLinkAsync()
         {
+            var id = ConnectedDeviceId;
+            if (id == null) return;
             try
             {
-                foreach (var c in _inputs)
+                _phoneDevice = await BluetoothLEDevice.FromIdAsync(id);
+                if (_phoneDevice != null)
                 {
-                    if (c.SubscribedClients.Count == 0) continue;
-                    var id = c.SubscribedClients[0].Session.DeviceId.Id;
-                    using var device = await BluetoothLEDevice.FromIdAsync(id);
-                    if (device != null && !string.IsNullOrWhiteSpace(device.Name))
+                    _session = await GattSession.FromDeviceIdAsync(_phoneDevice.BluetoothDeviceId);
+                    if (_session != null)
                     {
-                        ConnectedDeviceName = device.Name;
-                        if (State == PeripheralState.Connected)
-                            SetState(PeripheralState.Connected, $"{device.Name} connected");
+                        _session.MaintainConnection = true;
+                        Log.Info("Holding the Bluetooth link open");
                     }
-                    return;
+                    if (!string.IsNullOrWhiteSpace(_phoneDevice.Name))
+                    {
+                        ConnectedDeviceName = _phoneDevice.Name;
+                        if (State == PeripheralState.Connected)
+                            SetState(PeripheralState.Connected, $"{_phoneDevice.Name} connected");
+                    }
                 }
             }
             catch (Exception ex)
             {
-                Log.Error("Could not read phone name", ex);
+                Log.Error("Could not hold the Bluetooth link", ex);
             }
+        }
+
+        private void ReleaseLink()
+        {
+            try
+            {
+                if (_session != null) _session.MaintainConnection = false;
+                _session?.Dispose();
+                _phoneDevice?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Releasing link failed", ex);
+            }
+            _session = null;
+            _phoneDevice = null;
+        }
+
+        private void OnRadioStateChanged(Radio sender, object args)
+        {
+            Log.Info($"Bluetooth radio is now {sender.State}");
+            if (sender.State == RadioState.On && State != PeripheralState.Connected && State != PeripheralState.Advertising)
+                _ = StartAsync();
+            else if (sender.State != RadioState.On)
+                SetState(PeripheralState.Error, "Bluetooth is turned off. Turn it on in Windows Settings.");
         }
 
         private void SetState(PeripheralState state, string detail)

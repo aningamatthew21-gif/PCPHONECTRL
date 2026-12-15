@@ -111,6 +111,19 @@ namespace PhoneCtrl
 
             CloseBleHidIfRunning();
             _ = _phone.StartAsync();
+            EnsureShortcuts();
+
+            // After the PC wakes from sleep, Bluetooth advertising is often gone: restart it.
+            Microsoft.Win32.SystemEvents.PowerModeChanged += (_, args) =>
+            {
+                if (args.Mode != Microsoft.Win32.PowerModes.Resume) return;
+                Log.Info("PC woke up: restarting Bluetooth");
+                Dispatcher.InvokeAsync(async () =>
+                {
+                    await System.Threading.Tasks.Task.Delay(3000);
+                    if (_phone != null) await _phone.StartAsync();
+                });
+            };
 
             // Look for updates shortly after start, then every 4 hours.
             System.Threading.Tasks.Task.Run(Updater.CleanUp);
@@ -289,26 +302,52 @@ namespace PhoneCtrl
 
         public void CreateDesktopShortcut()
         {
+            if (CreateShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)))
+                MessageBox.Show("A PhoneCtrl shortcut is now on your desktop.", "PhoneCtrl",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
+        /// <summary>
+        /// Puts PhoneCtrl in the Start menu (refreshed every start, so it follows the exe if it moves) and,
+        /// the first time only, on the desktop.
+        /// </summary>
+        private void EnsureShortcuts()
+        {
+            CreateShortcut(Environment.GetFolderPath(Environment.SpecialFolder.Programs));
+            if (!Settings.DesktopShortcutCreated)
+            {
+                if (CreateShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)))
+                {
+                    Settings.DesktopShortcutCreated = true;
+                    Settings.Save();
+                    _tray?.Notify("PhoneCtrl is on your desktop",
+                        "Open it any time from the desktop icon or the Start menu. Close it with the ✕ on the widget.");
+                }
+            }
+        }
+
+        private bool CreateShortcut(string folder)
+        {
             try
             {
-                var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                var lnk = System.IO.Path.Combine(desktop, "PhoneCtrl.lnk");
+                if (string.IsNullOrEmpty(ExePath) || string.IsNullOrEmpty(folder)) return false;
+                var lnk = System.IO.Path.Combine(folder, "PhoneCtrl.lnk");
                 var shellType = Type.GetTypeFromProgID("WScript.Shell")
                     ?? throw new InvalidOperationException("Windows Script Host is not available.");
                 dynamic shell = Activator.CreateInstance(shellType)!;
                 dynamic shortcut = shell.CreateShortcut(lnk);
                 shortcut.TargetPath = ExePath;
                 shortcut.WorkingDirectory = System.IO.Path.GetDirectoryName(ExePath);
+                shortcut.IconLocation = ExePath + ",0";
                 shortcut.Description = "PhoneCtrl - control your iPhone from this PC";
                 shortcut.Save();
-                Log.Info("Desktop shortcut created: " + lnk);
-                MessageBox.Show("A PhoneCtrl shortcut is now on your desktop.", "PhoneCtrl",
-                    MessageBoxButton.OK, MessageBoxImage.Information);
+                Log.Info("Shortcut saved: " + lnk);
+                return true;
             }
             catch (Exception ex)
             {
-                Log.Error("Could not create desktop shortcut", ex);
-                MessageBox.Show("Couldn't create the shortcut: " + ex.Message, "PhoneCtrl");
+                Log.Error("Could not create shortcut in " + folder, ex);
+                return false;
             }
         }
 

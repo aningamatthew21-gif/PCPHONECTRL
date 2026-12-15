@@ -70,7 +70,9 @@ namespace PhoneCtrl.Ble
                 GattDeviceServicesResult services = null!;
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    services = await _device.GetGattServicesForUuidAsync(AmsService, BluetoothCacheMode.Uncached);
+                    // Cached first: a full (uncached) service discovery is heavier on the link.
+                    services = await _device.GetGattServicesForUuidAsync(AmsService,
+                        attempt == 0 ? BluetoothCacheMode.Cached : BluetoothCacheMode.Uncached);
                     if (services.Status == GattCommunicationStatus.Success && services.Services.Count > 0) break;
                     await Task.Delay(1500);
                 }
